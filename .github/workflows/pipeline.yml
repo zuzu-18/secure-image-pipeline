@@ -68,10 +68,15 @@ jobs:
           kubectl wait -n kyverno --for=condition=Available deploy --all --timeout=240s
           kubectl create secret docker-registry ghcr -n kyverno --docker-server=ghcr.io --docker-username="${{ github.actor }}" --docker-password="${{ github.token }}"
           kubectl create namespace prod
-          kubectl apply -f policy/
-          sleep 20
-          kubectl get imagevalidatingpolicies -o yaml | tail -40
+          # Kyverno can report ready a moment before it accepts connections.
+          for _ in $(seq 24); do kubectl apply -f policy/ && break; sleep 5; done
+          kubectl get imagevalidatingpolicies signed-images-only
+          # Wait until the policy is active. The next step checks that it is also correct.
+          for _ in $(seq 24); do
+            kubectl run probe -n prod --image=nginx --dry-run=server > /dev/null 2>&1 || exit 0; sleep 5
+          done
+          echo "The policy never became active"; exit 1
       - name: Try to run signed and unsigned images
         run: bash test/policy.sh "$IMAGE@${{ needs.release.outputs.digest }}" "$IMAGE:unsigned-test"
       - if: failure()
-        run: kubectl logs -n kyverno deploy/kyverno-admission-controller --tail=40 | cut -c1-600
+        run: kubectl logs -n kyverno deploy/kyverno-admission-controller --tail=400 | grep -iE 'signed-images|cosign|signature|unauthorized|denied' | tail -15 | cut -c1-500
