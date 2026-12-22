@@ -1,0 +1,41 @@
+# In the "prod" namespace, only images signed by this repository's pipeline on main can run.
+# Everything else is refused: unsigned images, images signed by someone else, public images.
+apiVersion: policies.kyverno.io/v1
+kind: ImageValidatingPolicy
+metadata:
+  name: signed-images-only
+spec:
+  failurePolicy: Fail
+  validationActions: [Deny]
+  webhookConfiguration:
+    timeoutSeconds: 30
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: prod
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods]
+  matchImageReferences:
+    - glob: "*"
+  credentials:
+    secrets: [ghcr] # lets Kyverno read signatures while the package is private
+  attestors:
+    - name: pipeline
+      cosign:
+        keyless:
+          identities:
+            - issuer: https://token.actions.githubusercontent.com
+              subject: https://github.com/zuzu-18/secure-image-pipeline/.github/workflows/pipeline.yml@refs/heads/main
+        ctlog:
+          url: https://rekor.sigstore.dev
+  validations:
+    - expression: >-
+        images.containers.map(image, verifyImageSignatures(image, [attestors.pipeline])).all(e, e > 0)
+      message: This image was not signed by the release pipeline.
+    # Extra containers would be a way around the check above, so they are not allowed.
+    - expression: >-
+        !has(object.spec.initContainers) && !has(object.spec.ephemeralContainers)
+      message: Init and debug containers are not allowed in prod.

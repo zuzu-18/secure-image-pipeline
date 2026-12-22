@@ -1,0 +1,77 @@
+name: Pipeline
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 5 * * 1" # new weaknesses are found in old images, so scan again every week
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+  TRIVY: aquasec/trivy:0.77.0
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write # the identity used for signing, so there is no signing key to leak
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: sigstore/cosign-installer@v4
+      - run: docker build -t "$IMAGE:$GITHUB_SHA" .
+      - name: Refuse images with serious weaknesses that have a fix
+        run: |
+          scan="docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v $HOME/trivy:/root/.cache $TRIVY image --quiet --scanners vuln,secret --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1"
+          $scan "$IMAGE:$GITHUB_SHA"
+          echo "Checking that the scan really stops a bad image"
+          docker pull -q nginx:1.21.0
+          if $scan nginx:1.21.0 > /dev/null; then echo "An old image with known weaknesses passed"; exit 1; fi
+      - name: Push
+        id: push
+        run: |
+          echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker push -q "$IMAGE:$GITHUB_SHA"
+          echo "digest=$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE:$GITHUB_SHA" | cut -d@ -f2)" >> "$GITHUB_OUTPUT"
+      - name: Sign, and attach the list of contents
+        run: |
+          ref="$IMAGE@${{ steps.push.outputs.digest }}"
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock "$TRIVY" image --quiet --format cyclonedx "$IMAGE:$GITHUB_SHA" > sbom.json
+          cosign sign --yes "$ref"
+          cosign attest --yes --type cyclonedx --predicate sbom.json "$ref"
+      - name: Push an unsigned image for the test
+        run: |
+          printf 'FROM %s\nLABEL purpose="unsigned test image"\n' "$IMAGE:$GITHUB_SHA" | docker build -q -t "$IMAGE:unsigned-test" -
+          docker push -q "$IMAGE:unsigned-test"
+
+  enforce:
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v7
+      - run: kind create cluster --wait 120s
+      - name: Install Kyverno and the policy
+        run: |
+          kubectl create -f https://github.com/kyverno/kyverno/releases/download/v1.20.0/install.yaml > /dev/null
+          kubectl wait -n kyverno --for=condition=Available deploy --all --timeout=240s
+          kubectl create secret docker-registry ghcr -n kyverno --docker-server=ghcr.io --docker-username="${{ github.actor }}" --docker-password="${{ github.token }}"
+          kubectl create namespace prod
+          kubectl apply -f policy/
+          sleep 20
+          kubectl get imagevalidatingpolicies -o yaml | tail -40
+      - name: Try to run signed and unsigned images
+        run: bash test/policy.sh "$IMAGE@${{ needs.release.outputs.digest }}" "$IMAGE:unsigned-test"
+      - if: failure()
+        run: kubectl logs -n kyverno deploy/kyverno-admission-controller --tail=40 | cut -c1-600
