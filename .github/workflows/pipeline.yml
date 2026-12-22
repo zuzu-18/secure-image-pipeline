@@ -25,8 +25,8 @@ jobs:
     outputs:
       digest: ${{ steps.push.outputs.digest }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: sigstore/cosign-installer@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - run: docker build -t "$IMAGE:$GITHUB_SHA" .
       - name: Refuse images with serious weaknesses that have a fix
         run: |
@@ -60,7 +60,7 @@ jobs:
       contents: read
       packages: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: kind create cluster --wait 120s
       - name: Install Kyverno and the policy
         run: |
