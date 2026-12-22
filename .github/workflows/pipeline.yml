@@ -3,6 +3,7 @@ name: Pipeline
 on:
   push:
     branches: [main]
+    paths-ignore: ['**.md']
   schedule:
     - cron: "0 5 * * 1" # new weaknesses are found in old images, so scan again every week
   workflow_dispatch:
